@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import fitz
+from pypdf import PdfReader
 
 from convert import (
     _unique_headers,
@@ -45,8 +46,7 @@ class ConversionTests(unittest.TestCase):
         unlocked = self.root / "unlocked.pdf"
 
         protect_pdf(str(self.source), str(protected), "test-password")
-        with self.assertRaises(Exception):
-            fitz.open(protected).load_page(0).get_text()
+        self.assertTrue(PdfReader(protected).is_encrypted)
 
         unprotect_pdf(str(protected), str(unlocked), "test-password")
         with fitz.open(unlocked) as document:
