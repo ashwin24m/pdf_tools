@@ -1,222 +1,230 @@
-import pdfplumber
-import pandas as pd
-from docx import Document
-from pdf2docx import Converter
-from pptx import Presentation
-from pptx.util import Inches
-import fitz  # PyMuPDF
-from pypdf import PdfReader, PdfWriter   # switched to modern package
-import pytesseract
-from PIL import Image
 import os
 import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
 
-# ✅ Set Tesseract path (update if installed elsewhere)
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+import fitz  # PyMuPDF
+import pandas as pd
+import pdfplumber
+import pytesseract
+from docx import Document
+from pdf2docx import Converter
+from PIL import Image
+from pptx import Presentation
+from pptx.util import Inches
+from pypdf import PdfReader, PdfWriter
 
-# ------------------------------
-# Excel Converter
-# ------------------------------
+# Set Tesseract explicitly only when the deployment provides a custom path.
+_tesseract_cmd = os.getenv("TESSERACT_CMD")
+if _tesseract_cmd:
+    pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
+
+
+def _unique_headers(raw_headers):
+    """Return non-empty, unique spreadsheet column names."""
+    headers = []
+    counts = Counter()
+    for index, value in enumerate(raw_headers):
+        name = str(value).strip() if value is not None else ""
+        name = name or f"Column {index + 1}"
+        counts[name] += 1
+        headers.append(name if counts[name] == 1 else f"{name}_{counts[name]}")
+    return headers
+
+
 def pdf_to_excel(pdf_path, excel_path="output.xlsx"):
     all_tables = []
+
     with pdfplumber.open(pdf_path) as pdf:
-        total_pages = len(pdf.pages)
         for page_num, page in enumerate(pdf.pages, start=1):
-            print(f"Processing page {page_num}/{total_pages} for tables...")
-            tables = page.extract_tables()
-            if not tables:
-                continue
-            for t_index, table in enumerate(tables, start=1):
-                if table:
-                    headers = table[0]
-                    headers = pd.io.parsers.ParserBase({'names': headers})._maybe_dedup_names(headers)
-                    df = pd.DataFrame(table[1:], columns=headers)
-                    all_tables.append(df)
-                    print(f"  ✔ Found table {t_index} on page {page_num}")
+            print(f"Processing page {page_num}/{len(pdf.pages)} for tables...")
+            for table in page.extract_tables() or []:
+                if not table:
+                    continue
+                headers = _unique_headers(table[0])
+                rows = table[1:] if len(table) > 1 else []
+                all_tables.append(pd.DataFrame(rows, columns=headers))
+
     if all_tables:
-        final_df = pd.concat(all_tables, ignore_index=True)
-        final_df.to_excel(excel_path, index=False)
-        print(f"✅ Saved tables to {excel_path}")
-    else:
-        # Fallback: dump text into Excel
-        with pdfplumber.open(pdf_path) as pdf:
-            text = []
-            total_pages = len(pdf.pages)
-            for page_num, page in enumerate(pdf.pages, start=1):
-                print(f"Processing page {page_num}/{total_pages} for text fallback...")
-                page_text = page.extract_text()
-                text.append(page_text if page_text else "")
-        df = pd.DataFrame({"Text": text})
-        df.to_excel(excel_path, index=False)
-        print(f"⚠ No tables found, saved raw text to {excel_path}")
+        pd.concat(all_tables, ignore_index=True).to_excel(excel_path, index=False)
+        print(f"Saved extracted tables to {excel_path}")
+        return
 
-# ------------------------------
-# Word Converter (layout-preserved)
-# ------------------------------
+    # If no tables are detected, preserve one row per page as a text fallback.
+    with pdfplumber.open(pdf_path) as pdf:
+        page_text = [page.extract_text() or "" for page in pdf.pages]
+    pd.DataFrame({"Page": range(1, len(page_text) + 1), "Text": page_text}).to_excel(
+        excel_path, index=False
+    )
+    print(f"No tables found; saved page text to {excel_path}")
+
+
 def pdf_to_word(pdf_path, word_path="output.docx"):
-    print(f"Converting {pdf_path} to Word (layout preserved)...")
-    cv = Converter(pdf_path)
-    cv.convert(word_path, start=0, end=None)  # all pages
-    cv.close()
-    print(f"✅ Saved to {word_path}")
+    converter = Converter(pdf_path)
+    try:
+        converter.convert(word_path, start=0, end=None)
+    finally:
+        converter.close()
+    print(f"Saved Word document to {word_path}")
 
-# ------------------------------
-# PPT Converter (pages as images)
-# ------------------------------
+
 def pdf_to_ppt(pdf_path, ppt_path="output.pptx"):
-    prs = Presentation()
-    blank_slide_layout = prs.slide_layouts[6]  # completely blank slide
-    doc = fitz.open(pdf_path)
-    total_pages = len(doc)
+    presentation = Presentation()
+    slide_width = presentation.slide_width
+    slide_height = presentation.slide_height
+    blank_layout = presentation.slide_layouts[6]
 
-    for page_num in range(total_pages):
-        print(f"Rendering page {page_num+1}/{total_pages} as slide...")
-        slide = prs.slides.add_slide(blank_slide_layout)
-        pix = doc[page_num].get_pixmap()
-        img_path = f"temp_page_{page_num}.png"
-        pix.save(img_path)
-        slide.shapes.add_picture(img_path, Inches(0), Inches(0), Inches(10), Inches(7.5))
-        os.remove(img_path)
+    with fitz.open(pdf_path) as pdf:
+        for page_num, page in enumerate(pdf, start=1):
+            print(f"Rendering page {page_num}/{len(pdf)} as a slide...")
+            slide = presentation.slides.add_slide(blank_layout)
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
 
-    prs.save(ppt_path)
-    print(f"✅ Saved to {ppt_path}")
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
+                image_path = image_file.name
+            try:
+                pixmap.save(image_path)
+                slide.shapes.add_picture(
+                    image_path, 0, 0, width=slide_width, height=slide_height
+                )
+            finally:
+                Path(image_path).unlink(missing_ok=True)
 
-# ------------------------------
-# Compress PDF (Fixed)
-# ------------------------------
-def compress_pdf(pdf_path, output_path="compressed.pdf", dpi=100, quality=60):
-    doc = fitz.open(pdf_path)
-    new_doc = fitz.open()
-    for page_num in range(len(doc)):
-        print(f"Compressing page {page_num+1}/{len(doc)}...")
-        pix = doc[page_num].get_pixmap(matrix=fitz.Matrix(dpi/72, dpi/72))
-        img_bytes = pix.tobytes("jpg")  # ✅ use jpeg instead of pdf
-        img_pdf = fitz.open("pdf", img_bytes)
-        new_doc.insert_pdf(img_pdf)
-    new_doc.save(output_path, deflate=True)
-    print(f"✅ Compressed PDF saved → {output_path}")
+    presentation.save(ppt_path)
+    print(f"Saved PowerPoint presentation to {ppt_path}")
 
-# ------------------------------
-# Password Protect / Unprotect
-# ------------------------------
-def protect_pdf(pdf_path, output_path="protected.pdf", password="1234"):
+
+def compress_pdf(pdf_path, output_path="compressed.pdf"):
+    """Apply lossless PDF cleanup/deflation without rasterizing page content."""
+    with fitz.open(pdf_path) as document:
+        document.save(
+            output_path,
+            garbage=4,
+            deflate=True,
+            clean=True,
+            deflate_images=True,
+            deflate_fonts=True,
+        )
+    print(f"Optimized PDF saved to {output_path}")
+
+
+def protect_pdf(pdf_path, output_path="protected.pdf", password=None):
+    if not password:
+        raise ValueError("A non-empty password is required.")
+
     reader = PdfReader(pdf_path)
     writer = PdfWriter()
     for page in reader.pages:
         writer.add_page(page)
-    writer.encrypt(password)
-    with open(output_path, "wb") as f:
-        writer.write(f)
-    print(f"🔒 Protected PDF saved → {output_path}")
+    writer.encrypt(user_password=password)
 
-def unprotect_pdf(pdf_path, output_path="unprotected.pdf", password="1234"):
+    with open(output_path, "wb") as output_file:
+        writer.write(output_file)
+    print(f"Password-protected PDF saved to {output_path}")
+
+
+def unprotect_pdf(pdf_path, output_path="unprotected.pdf", password=None):
+    if not password:
+        raise ValueError("The current password is required.")
+
     reader = PdfReader(pdf_path)
     if reader.is_encrypted:
         try:
-            reader.decrypt(password)
-        except:
-            print("❌ Wrong password. Cannot decrypt PDF.")
-            return
+            decrypted = reader.decrypt(password)
+        except Exception as exc:
+            raise ValueError("Incorrect password or unsupported PDF encryption.") from exc
+        if not decrypted:
+            raise ValueError("Incorrect password.")
+
     writer = PdfWriter()
     for page in reader.pages:
         writer.add_page(page)
-    with open(output_path, "wb") as f:
-        writer.write(f)
-    print(f"🔓 Unprotected PDF saved → {output_path}")
 
-# ------------------------------
-# OCR for Scanned PDFs (Fixed)
-# ------------------------------
-def ocr_pdf(pdf_path, output_path="ocr_output.docx"):
-    doc = Document()
+    with open(output_path, "wb") as output_file:
+        writer.write(output_file)
+    print(f"Unlocked PDF saved to {output_path}")
+
+
+def ocr_pdf(pdf_path, output_path="ocr_output.docx", language="eng"):
+    document = Document()
+
     with fitz.open(pdf_path) as pdf:
-        total_pages = len(pdf)
-        for page_num in range(total_pages):
-            print(f"OCR on page {page_num+1}/{total_pages}...")
-            pix = pdf[page_num].get_pixmap()
-            img_path = f"temp_page_{page_num}.png"
-            pix.save(img_path)
-            text = pytesseract.image_to_string(Image.open(img_path), lang="eng")
-            os.remove(img_path)
-            doc.add_heading(f"Page {page_num+1}", level=2)
-            doc.add_paragraph(text)
-    doc.save(output_path)
-    print(f"✅ OCR Word file saved → {output_path}")
+        for page_num, page in enumerate(pdf, start=1):
+            print(f"Running OCR on page {page_num}/{len(pdf)}...")
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+            extracted_text = pytesseract.image_to_string(image, lang=language)
+            document.add_heading(f"Page {page_num}", level=2)
+            document.add_paragraph(extracted_text.strip())
 
-# ------------------------------
-# Auto-Detection
-# ------------------------------
+    document.save(output_path)
+    print(f"OCR Word document saved to {output_path}")
+
+
 def detect_mode(pdf_path):
-    text_count, table_count = 0, 0
+    text_count = 0
+    table_count = 0
+
     with pdfplumber.open(pdf_path) as pdf:
-        total_pages = len(pdf.pages)
         for page_num, page in enumerate(pdf.pages, start=1):
-            print(f"Analyzing page {page_num}/{total_pages}...")
-            text = page.extract_text()
-            if text:
-                text_count += len(text.split())
-            tables = page.extract_tables()
-            if tables:
-                table_count += len(tables)
+            print(f"Analyzing page {page_num}/{len(pdf.pages)}...")
+            text = page.extract_text() or ""
+            text_count += len(text.split())
+            table_count += len(page.find_tables())
 
-    if table_count > text_count / 50:
+    if table_count:
         return "excel"
-    elif text_count > 200:
+    if text_count > 200:
         return "word"
-    else:
-        return "ppt"
+    return "ocr"
 
-# ------------------------------
-# Main CLI
-# ------------------------------
-if __name__ == "__main__":
+
+def main():
     if len(sys.argv) < 2:
-        print("Usage: python convert.py <input.pdf> [--output=auto|excel|word|ppt|compress|protect|unprotect|ocr] [--password=xxxx]")
-        sys.exit(1)
+        print(
+            "Usage: python convert.py <input.pdf> "
+            "[--output=auto|excel|word|ppt|compress|protect|unprotect|ocr] "
+            "[--password=xxxx]"
+        )
+        raise SystemExit(1)
 
-    pdf_file = sys.argv[1]
-    if not os.path.exists(pdf_file):
-        print(f"❌ File not found: {pdf_file}")
-        sys.exit(1)
+    pdf_file = Path(sys.argv[1])
+    if not pdf_file.is_file():
+        print(f"File not found: {pdf_file}")
+        raise SystemExit(1)
 
-    # Default mode
     output_mode = "auto"
     password = None
-
-    # Parse args
-    for arg in sys.argv[2:]:
-        if arg.startswith("--output"):
-            parts = arg.split("=")
-            if len(parts) == 2:
-                output_mode = parts[1].strip().lower()
-        elif arg.startswith("--password"):
-            parts = arg.split("=")
-            if len(parts) == 2:
-                password = parts[1].strip()
+    for argument in sys.argv[2:]:
+        if argument.startswith("--output="):
+            output_mode = argument.split("=", 1)[1].strip().lower()
+        elif argument.startswith("--password="):
+            password = argument.split("=", 1)[1]
 
     if output_mode == "auto":
-        output_mode = detect_mode(pdf_file)
-        print(f"🔍 Auto-detected best format: {output_mode}")
+        output_mode = detect_mode(str(pdf_file))
+        print(f"Auto-detected output: {output_mode}")
 
-    if output_mode == "excel":
-        pdf_to_excel(pdf_file, "output.xlsx")
-    elif output_mode == "word":
-        pdf_to_word(pdf_file, "output.docx")
-    elif output_mode == "ppt":
-        pdf_to_ppt(pdf_file, "output.pptx")
-    elif output_mode == "compress":
-        compress_pdf(pdf_file, "compressed.pdf")
-    elif output_mode == "protect":
-        if not password:
-            print("❌ Please provide a password with --password=xxxx")
-        else:
-            protect_pdf(pdf_file, "protected.pdf", password)
-    elif output_mode == "unprotect":
-        if not password:
-            print("❌ Please provide the current password with --password=xxxx")
-        else:
-            unprotect_pdf(pdf_file, "unprotected.pdf", password)
-    elif output_mode == "ocr":
-        ocr_pdf(pdf_file, "ocr_output.docx")
+    output_files = {
+        "excel": ("output.xlsx", pdf_to_excel),
+        "word": ("output.docx", pdf_to_word),
+        "ppt": ("output.pptx", pdf_to_ppt),
+        "compress": ("compressed.pdf", compress_pdf),
+        "protect": ("protected.pdf", protect_pdf),
+        "unprotect": ("unprotected.pdf", unprotect_pdf),
+        "ocr": ("ocr_output.docx", ocr_pdf),
+    }
+    if output_mode not in output_files:
+        print("Unknown output mode.")
+        raise SystemExit(2)
+
+    output_name, converter = output_files[output_mode]
+    if output_mode in {"protect", "unprotect"}:
+        converter(str(pdf_file), output_name, password)
     else:
-        print("❌ Unknown output mode. Use --output=auto|excel|word|ppt|compress|protect|unprotect|ocr")
+        converter(str(pdf_file), output_name)
+
+
+if __name__ == "__main__":
+    main()
