@@ -10,13 +10,34 @@ import pytesseract
 from PIL import Image
 import os
 import sys
+import shutil
 
-# ✅ Set Tesseract path (update if installed elsewhere)
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+# Use an explicitly configured Tesseract path or discover it from PATH.
+# If neither is set, pytesseract falls back to its default `tesseract` command.
+tesseract_cmd = os.environ.get("TESSERACT_CMD") or shutil.which("tesseract")
+if tesseract_cmd:
+    pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
 
 # ------------------------------
 # Excel Converter
 # ------------------------------
+def make_unique_headers(headers):
+    """Return non-empty, unique column names without using pandas internals."""
+    result = []
+    counts = {}
+
+    for index, header in enumerate(headers, start=1):
+        name = str(header).strip() if header is not None else ""
+        if not name or name.lower() == "none":
+            name = f"Column_{index}"
+
+        count = counts.get(name, 0)
+        counts[name] = count + 1
+        result.append(name if count == 0 else f"{name}_{count}")
+
+    return result
+
+
 def pdf_to_excel(pdf_path, excel_path="output.xlsx"):
     all_tables = []
     with pdfplumber.open(pdf_path) as pdf:
@@ -29,7 +50,7 @@ def pdf_to_excel(pdf_path, excel_path="output.xlsx"):
             for t_index, table in enumerate(tables, start=1):
                 if table:
                     headers = table[0]
-                    headers = pd.io.parsers.ParserBase({'names': headers})._maybe_dedup_names(headers)
+                    headers = make_unique_headers(headers)
                     df = pd.DataFrame(table[1:], columns=headers)
                     all_tables.append(df)
                     print(f"  ✔ Found table {t_index} on page {page_num}")
