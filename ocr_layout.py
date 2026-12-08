@@ -380,15 +380,18 @@ def _ocr_cell(image, bbox, psm=6, padding=5, numeric=False, center_only=False):
         return {"text": "", "word_count": 0, "mean_confidence": None}
 
     if numeric:
-        # Day-count cells are narrow and contain short numeric values.
-        scale = 2 if crop.shape[0] > 120 else 3
+        # Merged total cells need their original grayscale appearance; the
+        # centered value can be faint and thresholding may erase its strokes.
+        # Single-row numeric cells benefit from adaptive thresholding.
+        scale = 2 if center_only or crop.shape[0] > 120 else 3
         crop = cv2.resize(
             crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
         )
-        crop = cv2.adaptiveThreshold(
-            crop, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY, 31, 7
-        )
+        if not center_only:
+            crop = cv2.adaptiveThreshold(
+                crop, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                cv2.THRESH_BINARY, 31, 7
+            )
         config = (
             f"--psm {psm} "
             "-c tessedit_char_whitelist=0123456789./-"
@@ -479,7 +482,8 @@ def assign_words_to_cells(words, table, image=None, cell_psm=6):
             y1, y2 = rows[row_start], rows[row_end + 1]
             bbox = [x1, y1, x2, y2]
             row_span = row_end - row_start + 1
-            numeric = column_index >= 3
+            # Row 0 is the table header, whose last three columns are text.
+            numeric = column_index >= 3 and row_start > 0
 
             if image is not None:
                 cell_ocr = _ocr_cell(
