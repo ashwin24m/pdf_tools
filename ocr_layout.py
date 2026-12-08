@@ -600,7 +600,8 @@ if __name__ == "__main__":
             print(
                 f"Page {page['page']}: table detected "
                 f"({table['row_count']} row bands, "
-                f"{table['column_count']} columns)"
+                f"{table['column_count']} columns, "
+                f"{table.get('merged_cell_count', 0)} vertically merged cells)"
             )
         else:
             print(f"Page {page['page']}: no table detected ({table['reason']})")
