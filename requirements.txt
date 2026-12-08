@@ -11,4 +11,4 @@ pypdf
 pytesseract
 Pillow
 python-multipart
-
+opencv-python-headless
