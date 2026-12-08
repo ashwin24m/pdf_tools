@@ -242,7 +242,9 @@ def _format_outside_text(document, words, dpi, first_y=None, final_y=None):
         paragraph.paragraph_format.space_before = Pt(gap_px * 72 / dpi)
 
         first_x = line_words[0]["x"]
-        paragraph.paragraph_format.left_indent = Inches(first_x / dpi)
+        paragraph.paragraph_format.left_indent = Inches(
+            max(0, first_x / dpi - PAGE_MARGIN_INCHES)
+        )
 
         run = paragraph.add_run(" ".join(word["text"] for word in line_words))
         run.font.name = BODY_FONT
@@ -355,7 +357,7 @@ def _add_plain_page(document, page, dpi):
             paragraph.paragraph_format.space_before = Pt(gap * 72 / dpi)
 
         paragraph.paragraph_format.left_indent = Inches(
-            line["words"][0]["x"] / dpi
+            max(0, line["words"][0]["x"] / dpi - PAGE_MARGIN_INCHES)
         )
         run = paragraph.add_run(
             " ".join(word["text"] for word in line["words"])
