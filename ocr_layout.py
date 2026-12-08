@@ -1,11 +1,9 @@
-
+import argparse
 import json
 
 import cv2
-
-import pymupdf
-
 import numpy as np
+import pymupdf
 import pytesseract
 from pytesseract import Output
 
@@ -21,27 +19,50 @@ def render_page(page, dpi=DPI):
         colorspace=pymupdf.csGRAY,
         alpha=False,
     )
-
-    image = np.frombuffer(
+    return np.frombuffer(
         pixmap.samples, dtype=np.uint8
     ).reshape(pixmap.height, pixmap.width)
 
-    return image
+
+def _group_positions(positions, tolerance=5):
+    """Collapse adjacent detected pixels into one line coordinate."""
+    if not positions:
+        return []
+
+    groups = [[positions[0]]]
+    for position in positions[1:]:
+        if position - groups[-1][-1] <= tolerance:
+            groups[-1].append(position)
+        else:
+            groups.append([position])
+
+    return [int(round(sum(group) / len(group))) for group in groups]
+
+
+def _projection_lines(mask, axis, minimum_ratio=0.45, tolerance=5):
+    """Find long rule lines using a projection of a morphology mask."""
+    projection = np.count_nonzero(mask, axis=axis)
+    maximum = int(projection.max()) if projection.size else 0
+    if maximum == 0:
+        return []
+
+    threshold = max(10, int(maximum * minimum_ratio))
+    positions = np.flatnonzero(projection >= threshold).tolist()
+    return _group_positions(positions, tolerance=tolerance)
 
 
 def detect_table_lines(image):
-    """Detect horizontal and vertical lines in a scanned page."""
+    """Detect long horizontal and vertical rules on a scanned page."""
     _, binary = cv2.threshold(
         image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
-
     height, width = binary.shape
 
     horizontal_kernel = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (max(20, width // 30), 1)
+        cv2.MORPH_RECT, (max(30, width // 35), 1)
     )
     vertical_kernel = cv2.getStructuringElement(
-        cv2.MORPH_RECT, (1, max(20, height // 30))
+        cv2.MORPH_RECT, (1, max(30, height // 35))
     )
 
     horizontal = cv2.morphologyEx(
@@ -51,45 +72,124 @@ def detect_table_lines(image):
         binary, cv2.MORPH_OPEN, vertical_kernel
     )
 
-    horizontal_positions = []
-    vertical_positions = []
-
-    contours, _ = cv2.findContours(
-        horizontal, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    # Close small breaks caused by text touching or interrupting scanned rules.
+    horizontal = cv2.morphologyEx(
+        horizontal, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, width // 250), 1))
     )
-    for contour in contours:
-        x, y, w, h = cv2.boundingRect(contour)
-        if w >= width * 0.05:
-            horizontal_positions.append(y + h // 2)
-
-    contours, _ = cv2.findContours(
-        vertical, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    vertical = cv2.morphologyEx(
+        vertical, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(5, height // 250)))
     )
-    for contour in contours:
-        x, y, w, h = cv2.boundingRect(contour)
-        if h >= height * 0.05:
-            vertical_positions.append(x + w // 2)
+
+    horizontal_positions = _projection_lines(
+        horizontal, axis=1, minimum_ratio=0.40
+    )
+    vertical_positions = _projection_lines(
+        vertical, axis=0, minimum_ratio=0.35
+    )
 
     return {
-        "horizontal": sorted(horizontal_positions),
-        "vertical": sorted(vertical_positions),
+        "horizontal": horizontal_positions,
+        "vertical": vertical_positions,
     }
 
 
-def extract_words(image):
+def detect_table_geometry(image, lines=None):
+    """
+    Detect a dominant ruled table and describe its grid.
+
+    Coordinates are pixel coordinates in the rendered page. The detector
+    deliberately reports geometry rather than guessing table text or meaning.
+    """
+    height, width = image.shape[:2]
+    lines = lines or detect_table_lines(image)
+    horizontal = lines["horizontal"]
+    vertical = lines["vertical"]
+
+    if len(horizontal) < 3 or len(vertical) < 3:
+        return {
+            "detected": False,
+            "reason": "Not enough long horizontal or vertical rules",
+            "bbox": None,
+            "column_boundaries": [],
+            "row_boundaries": [],
+            "rows": [],
+        }
+
+    # The table is the region covered by the outermost reliable grid rules.
+    left, right = min(vertical), max(vertical)
+    top, bottom = min(horizontal), max(horizontal)
+
+    if right - left < width * 0.25 or bottom - top < height * 0.08:
+        return {
+            "detected": False,
+            "reason": "Detected rules do not form a sufficiently large table",
+            "bbox": None,
+            "column_boundaries": [],
+            "row_boundaries": [],
+            "rows": [],
+        }
+
+    # Keep only rules inside the candidate table and include its outer edges.
+    columns = sorted(set(
+        [left, right] +
+        [x for x in vertical if left <= x <= right]
+    ))
+    rows = sorted(set(
+        [top, bottom] +
+        [y for y in horizontal if top <= y <= bottom]
+    ))
+
+    # Remove implausibly close duplicate boundaries caused by scan noise.
+    columns = _group_positions(columns, tolerance=8)
+    rows = _group_positions(rows, tolerance=6)
+
+    row_records = []
+    for row_index in range(len(rows) - 1):
+        y1, y2 = rows[row_index], rows[row_index + 1]
+        if y2 - y1 < 5:
+            continue
+
+        cells = []
+        for column_index in range(len(columns) - 1):
+            x1, x2 = columns[column_index], columns[column_index + 1]
+            if x2 - x1 < 5:
+                continue
+            cells.append({
+                "column": column_index,
+                "bbox": [x1, y1, x2, y2],
+            })
+
+        row_records.append({
+            "row": len(row_records),
+            "bbox": [left, y1, right, y2],
+            "cells": cells,
+        })
+
+    return {
+        "detected": True,
+        "bbox": [left, top, right, bottom],
+        "column_boundaries": columns,
+        "row_boundaries": rows,
+        "column_count": max(0, len(columns) - 1),
+        "row_count": len(row_records),
+        "rows": row_records,
+    }
+
+
+def extract_words(image, psm=6):
     """Extract recognized words and their bounding boxes."""
     data = pytesseract.image_to_data(
         image,
         lang="eng",
         output_type=Output.DICT,
-        config="--psm 6",
+        config=f"--psm {psm}",
     )
 
     words = []
-
-    for i, text in enumerate(data["text"]):
-        text = text.strip()
-
+    for i, raw_text in enumerate(data["text"]):
+        text = raw_text.strip()
         if not text:
             continue
 
@@ -104,20 +204,62 @@ def extract_words(image):
         words.append({
             "text": text,
             "confidence": confidence,
-            "x": data["left"][i],
-            "y": data["top"][i],
-            "width": data["width"][i],
-            "height": data["height"][i],
-            "block": data["block_num"][i],
-            "paragraph": data["par_num"][i],
-            "line": data["line_num"][i],
+            "x": int(data["left"][i]),
+            "y": int(data["top"][i]),
+            "width": int(data["width"][i]),
+            "height": int(data["height"][i]),
+            "block": int(data["block_num"][i]),
+            "paragraph": int(data["par_num"][i]),
+            "line": int(data["line_num"][i]),
         })
 
     return words
 
 
-def analyze_pdf(pdf_path, dpi=DPI):
-    """Analyze each page for OCR words and possible table lines."""
+def assign_words_to_cells(words, table):
+    """Assign OCR words to detected cells by their bounding-box centers."""
+    if not table.get("detected"):
+        return []
+
+    assigned_rows = []
+    for row in table["rows"]:
+        assigned_cells = []
+        for cell in row["cells"]:
+            x1, y1, x2, y2 = cell["bbox"]
+            cell_words = []
+
+            for word in words:
+                center_x = word["x"] + word["width"] / 2
+                center_y = word["y"] + word["height"] / 2
+                if x1 <= center_x < x2 and y1 <= center_y < y2:
+                    cell_words.append(word)
+
+            cell_words.sort(key=lambda item: (item["y"], item["x"]))
+            cell_text = " ".join(item["text"] for item in cell_words)
+            confidence = (
+                round(sum(item["confidence"] for item in cell_words) /
+                      len(cell_words), 2)
+                if cell_words else None
+            )
+
+            assigned_cells.append({
+                **cell,
+                "text": cell_text,
+                "word_count": len(cell_words),
+                "mean_confidence": confidence,
+            })
+
+        assigned_rows.append({
+            "row": row["row"],
+            "bbox": row["bbox"],
+            "cells": assigned_cells,
+        })
+
+    return assigned_rows
+
+
+def analyze_pdf(pdf_path, dpi=DPI, psm=6):
+    """Analyze each page for OCR words and ruled-table geometry."""
     results = []
 
     with pymupdf.open(pdf_path) as pdf:
@@ -126,14 +268,20 @@ def analyze_pdf(pdf_path, dpi=DPI):
 
             image = render_page(page, dpi)
             lines = detect_table_lines(image)
-            words = extract_words(image)
+            table = detect_table_geometry(image, lines)
+            words = extract_words(image, psm=psm)
+
+            if table.get("detected"):
+                table["rows"] = assign_words_to_cells(words, table)
 
             results.append({
                 "page": page_number,
                 "width": image.shape[1],
                 "height": image.shape[0],
+                "dpi": dpi,
                 "horizontal_lines": lines["horizontal"],
                 "vertical_lines": lines["vertical"],
+                "table": table,
                 "word_count": len(words),
                 "words": words,
             })
@@ -142,18 +290,31 @@ def analyze_pdf(pdf_path, dpi=DPI):
 
 
 if __name__ == "__main__":
-    import argparse
-
     parser = argparse.ArgumentParser(
-        description="Analyze scanned PDF layout using OCR."
+        description="Analyze scanned PDF layout using OCR and table geometry."
     )
     parser.add_argument("pdf", help="Input PDF path")
     parser.add_argument("--output", default="ocr_analysis.json")
+    parser.add_argument("--dpi", type=int, default=DPI)
+    parser.add_argument(
+        "--psm", type=int, default=6,
+        help="Tesseract page segmentation mode (default: 6)"
+    )
     args = parser.parse_args()
 
-    analysis = analyze_pdf(args.pdf)
+    analysis = analyze_pdf(args.pdf, dpi=args.dpi, psm=args.psm)
 
     with open(args.output, "w", encoding="utf-8") as file:
         json.dump(analysis, file, indent=2, ensure_ascii=False)
 
     print(f"Analysis saved to {args.output}")
+    for page in analysis:
+        table = page["table"]
+        if table["detected"]:
+            print(
+                f"Page {page['page']}: table detected "
+                f"({table['row_count']} row bands, "
+                f"{table['column_count']} columns)"
+            )
+        else:
+            print(f"Page {page['page']}: no table detected ({table['reason']})")
