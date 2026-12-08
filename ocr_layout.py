@@ -332,46 +332,163 @@ def _ocr_cell(image, bbox, psm=6, padding=5):
     }
 
 
+def _has_horizontal_separator(
+    image, y, x1, x2, search_radius=12,
+    darkness_threshold=220, minimum_coverage=0.45
+):
+    """
+    Detect a horizontal rule inside one column at a candidate row boundary.
+
+    The page-wide detector can find a row boundary from the other columns even
+    when this column has no rule. Searching a small vertical band handles the
+    slight skew/offset in scanned rules. Coverage is measured across the cell
+    width, so isolated text is less likely to look like a separator.
+    """
+    height, width = image.shape[:2]
+    left = max(0, min(width, x1 + 8))
+    right = max(left, min(width, x2 - 8))
+    top = max(0, y - search_radius)
+    bottom = min(height, y + search_radius + 1)
+
+    if right <= left or bottom <= top:
+        return False
+
+    region = image[top:bottom, left:right]
+    row_coverage = np.mean(region < darkness_threshold, axis=1)
+    return bool(row_coverage.size and float(row_coverage.max()) >= minimum_coverage)
+
+
+def _ocr_cell(image, bbox, psm=6, padding=5, numeric=False, center_only=False):
+    """Run OCR on a cell crop, with a numeric mode for day-count columns."""
+    x1, y1, x2, y2 = bbox
+    height, width = image.shape[:2]
+
+    x1 = max(0, min(width, x1 + padding))
+    x2 = max(x1, min(width, x2 - padding))
+    y1 = max(0, min(height, y1 + padding))
+    y2 = max(y1, min(height, y2 - padding))
+
+    if center_only:
+        # Vertically merged total cells contain one centered value. Avoid
+        # signatures/page-footers or other content near the cell edges.
+        cell_height = y2 - y1
+        y1 += int(cell_height * 0.25)
+        y2 -= int(cell_height * 0.25)
+
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        return {"text": "", "word_count": 0, "mean_confidence": None}
+
+    if numeric:
+        # Day-count cells are narrow and contain short numeric values.
+        scale = 2 if crop.shape[0] > 120 else 3
+        crop = cv2.resize(
+            crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+        )
+        crop = cv2.adaptiveThreshold(
+            crop, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 31, 7
+        )
+        config = (
+            f"--psm {psm} "
+            "-c tessedit_char_whitelist=0123456789./-"
+        )
+    else:
+        if crop.shape[0] < 100 or crop.shape[1] < 500:
+            crop = cv2.resize(
+                crop, None, fx=1.5, fy=1.5,
+                interpolation=cv2.INTER_CUBIC
+            )
+        config = f"--psm {psm}"
+
+    data = pytesseract.image_to_data(
+        crop,
+        lang="eng",
+        output_type=Output.DICT,
+        config=config,
+    )
+
+    recognized = []
+    confidences = []
+    for raw_text, raw_confidence in zip(data["text"], data["conf"]):
+        text = raw_text.strip()
+        if not text:
+            continue
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            continue
+        if confidence < 0:
+            continue
+        recognized.append(text)
+        confidences.append(confidence)
+
+    return {
+        "text": " ".join(recognized),
+        "word_count": len(recognized),
+        "mean_confidence": (
+            round(sum(confidences) / len(confidences), 2)
+            if confidences else None
+        ),
+    }
+
+
 def assign_words_to_cells(words, table, image=None, cell_psm=6):
     """
-    Build row cells, detect horizontal spans caused by missing vertical rules,
-    and OCR each resulting cell crop.
+    Assign OCR to logical cells, including cells vertically merged over rows.
 
-    The page-level OCR assignment remains available as a fallback and for
-    comparison. When an image is supplied, cropped-cell OCR is authoritative.
+    A page-wide horizontal rule may still exist because it crosses the other
+    columns. Therefore, each column is checked independently to determine
+    whether a boundary is present in that column or the cell continues down.
     """
     if not table.get("detected"):
         return []
 
+    rows = table["row_boundaries"]
     columns = table["column_boundaries"]
-    assigned_rows = []
+    row_count = len(rows) - 1
+    column_count = len(columns) - 1
 
-    for row in table["rows"]:
-        _, y1, _, y2 = row["bbox"]
+    # Detect row spans independently for each column.
+    spans_by_column = []
+    for column_index in range(column_count):
+        x1, x2 = columns[column_index], columns[column_index + 1]
         spans = []
-        span_start = 0
+        row_start = 0
 
-        for boundary_index in range(1, len(columns) - 1):
-            separator_present = (
+        for boundary_index in range(1, row_count):
+            boundary_y = rows[boundary_index]
+            has_separator = (
                 image is None or
-                _has_vertical_separator(
-                    image, columns[boundary_index], y1, y2
-                )
+                _has_horizontal_separator(image, boundary_y, x1, x2)
             )
-            if separator_present:
-                spans.append((span_start, boundary_index))
-                span_start = boundary_index
+            if has_separator:
+                spans.append((row_start, boundary_index - 1))
+                row_start = boundary_index
 
-        spans.append((span_start, len(columns) - 1))
+        spans.append((row_start, row_count - 1))
+        spans_by_column.append(spans)
 
-        assigned_cells = []
-        for column_start, column_end in spans:
-            x1 = columns[column_start]
-            x2 = columns[column_end]
+    cells_by_row = [[] for _ in range(row_count)]
+    all_cells = []
+
+    for column_index, spans in enumerate(spans_by_column):
+        x1, x2 = columns[column_index], columns[column_index + 1]
+
+        for row_start, row_end in spans:
+            y1, y2 = rows[row_start], rows[row_end + 1]
             bbox = [x1, y1, x2, y2]
+            row_span = row_end - row_start + 1
+            numeric = column_index >= 3
 
             if image is not None:
-                cell_ocr = _ocr_cell(image, bbox, psm=cell_psm)
+                cell_ocr = _ocr_cell(
+                    image,
+                    bbox,
+                    psm=cell_psm,
+                    numeric=numeric,
+                    center_only=(numeric and row_span > 1),
+                )
             else:
                 cell_words = []
                 for word in words:
@@ -392,21 +509,33 @@ def assign_words_to_cells(words, table, image=None, cell_psm=6):
                     ),
                 }
 
-            assigned_cells.append({
-                "column_start": column_start,
-                "column_end": column_end,
-                "column_span": column_end - column_start,
-                "merged": column_end - column_start > 1,
+            cell = {
+                "row_start": row_start,
+                "row_end": row_end,
+                "row_span": row_span,
+                "column_start": column_index,
+                "column_end": column_index,
+                "column_span": 1,
+                "merged": row_span > 1,
                 "bbox": bbox,
                 **cell_ocr,
-            })
+            }
+            cells_by_row[row_start].append(cell)
+            all_cells.append(cell)
 
+    assigned_rows = []
+    for row_index in range(row_count):
         assigned_rows.append({
-            "row": row["row"],
-            "bbox": row["bbox"],
-            "cells": assigned_cells,
+            "row": row_index,
+            "bbox": [columns[0], rows[row_index], columns[-1], rows[row_index + 1]],
+            "cells": sorted(
+                cells_by_row[row_index],
+                key=lambda cell: cell["column_start"]
+            ),
         })
 
+    table["cells"] = all_cells
+    table["merged_cell_count"] = sum(1 for cell in all_cells if cell["merged"])
     return assigned_rows
 
 def analyze_pdf(pdf_path, dpi=DPI, psm=6):
