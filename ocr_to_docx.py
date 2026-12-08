@@ -208,6 +208,17 @@ def _format_cell(cell, text, column_index, font_size=6.0, bold=False):
 def _format_outside_text(document, words, dpi, first_y=None, final_y=None):
     """Write OCR text outside the main grid as editable Word paragraphs."""
     lines = group_words_into_lines(words)
+    if not lines:
+        if first_y is not None and final_y is not None:
+            gap_px = max(0, final_y - first_y)
+            if gap_px:
+                spacer = document.add_paragraph()
+                spacer.paragraph_format.space_before = Pt(0)
+                spacer.paragraph_format.space_after = Pt(gap_px * 72 / dpi)
+                spacer.paragraph_format.line_spacing = Pt(1)
+                spacer.add_run(" ").font.size = Pt(1)
+        return
+
     previous_center = None
     first_line = True
 
