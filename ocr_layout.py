@@ -252,37 +252,153 @@ def extract_words(image, psm=6):
     return words
 
 
-def assign_words_to_cells(words, table):
-    """Assign OCR words to detected cells by their bounding-box centers."""
+def _has_vertical_separator(image, x, y1, y2, line_width=5):
+    """
+    Check whether a vertical rule separates two adjacent cells in one row.
+
+    The check uses the original grayscale pixels rather than the long-line
+    morphology mask, because merged-cell separators may be shorter than the
+    full-page line-detection kernel.
+    """
+    height, width = image.shape[:2]
+    x1 = max(0, x - line_width)
+    x2 = min(width, x + line_width + 1)
+    y1 = min(height, max(0, y1 + 5))
+    y2 = min(height, max(y1, y2 - 5))
+
+    if x2 <= x1 or y2 <= y1:
+        return False
+
+    strip = image[y1:y2, x1:x2]
+    if strip.size == 0:
+        return False
+
+    _, binary = cv2.threshold(
+        strip, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+    )
+    row_coverage = np.count_nonzero(binary, axis=1) >= max(1, int((x2 - x1) * 0.25))
+    return float(np.mean(row_coverage)) >= 0.35
+
+
+def _ocr_cell(image, bbox, psm=6, padding=5):
+    """Run OCR on a cropped cell and return text plus confidence."""
+    x1, y1, x2, y2 = bbox
+    height, width = image.shape[:2]
+
+    x1 = max(0, min(width, x1 + padding))
+    x2 = max(x1, min(width, x2 - padding))
+    y1 = max(0, min(height, y1 + padding))
+    y2 = max(y1, min(height, y2 - padding))
+
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        return {"text": "", "word_count": 0, "mean_confidence": None}
+
+    # Upscale small cell crops to help Tesseract read compact text.
+    if crop.shape[0] < 100 or crop.shape[1] < 500:
+        crop = cv2.resize(
+            crop, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC
+        )
+
+    data = pytesseract.image_to_data(
+        crop,
+        lang="eng",
+        output_type=Output.DICT,
+        config=f"--psm {psm}",
+    )
+
+    recognized = []
+    confidences = []
+    for raw_text, raw_confidence in zip(data["text"], data["conf"]):
+        text = raw_text.strip()
+        if not text:
+            continue
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            continue
+        if confidence < 0:
+            continue
+        recognized.append(text)
+        confidences.append(confidence)
+
+    return {
+        "text": " ".join(recognized),
+        "word_count": len(recognized),
+        "mean_confidence": (
+            round(sum(confidences) / len(confidences), 2)
+            if confidences else None
+        ),
+    }
+
+
+def assign_words_to_cells(words, table, image=None, cell_psm=6):
+    """
+    Build row cells, detect horizontal spans caused by missing vertical rules,
+    and OCR each resulting cell crop.
+
+    The page-level OCR assignment remains available as a fallback and for
+    comparison. When an image is supplied, cropped-cell OCR is authoritative.
+    """
     if not table.get("detected"):
         return []
 
+    columns = table["column_boundaries"]
     assigned_rows = []
+
     for row in table["rows"]:
-        assigned_cells = []
-        for cell in row["cells"]:
-            x1, y1, x2, y2 = cell["bbox"]
-            cell_words = []
+        _, y1, _, y2 = row["bbox"]
+        spans = []
+        span_start = 0
 
-            for word in words:
-                center_x = word["x"] + word["width"] / 2
-                center_y = word["y"] + word["height"] / 2
-                if x1 <= center_x < x2 and y1 <= center_y < y2:
-                    cell_words.append(word)
-
-            cell_words.sort(key=lambda item: (item["y"], item["x"]))
-            cell_text = " ".join(item["text"] for item in cell_words)
-            confidence = (
-                round(sum(item["confidence"] for item in cell_words) /
-                      len(cell_words), 2)
-                if cell_words else None
+        for boundary_index in range(1, len(columns) - 1):
+            separator_present = (
+                image is None or
+                _has_vertical_separator(
+                    image, columns[boundary_index], y1, y2
+                )
             )
+            if separator_present:
+                spans.append((span_start, boundary_index))
+                span_start = boundary_index
+
+        spans.append((span_start, len(columns) - 1))
+
+        assigned_cells = []
+        for column_start, column_end in spans:
+            x1 = columns[column_start]
+            x2 = columns[column_end]
+            bbox = [x1, y1, x2, y2]
+
+            if image is not None:
+                cell_ocr = _ocr_cell(image, bbox, psm=cell_psm)
+            else:
+                cell_words = []
+                for word in words:
+                    center_x = word["x"] + word["width"] / 2
+                    center_y = word["y"] + word["height"] / 2
+                    if x1 <= center_x < x2 and y1 <= center_y < y2:
+                        cell_words.append(word)
+
+                cell_words.sort(key=lambda item: (item["y"], item["x"]))
+                cell_ocr = {
+                    "text": " ".join(item["text"] for item in cell_words),
+                    "word_count": len(cell_words),
+                    "mean_confidence": (
+                        round(
+                            sum(item["confidence"] for item in cell_words) /
+                            len(cell_words), 2
+                        ) if cell_words else None
+                    ),
+                }
 
             assigned_cells.append({
-                **cell,
-                "text": cell_text,
-                "word_count": len(cell_words),
-                "mean_confidence": confidence,
+                "column_start": column_start,
+                "column_end": column_end,
+                "column_span": column_end - column_start,
+                "merged": column_end - column_start > 1,
+                "bbox": bbox,
+                **cell_ocr,
             })
 
         assigned_rows.append({
@@ -292,7 +408,6 @@ def assign_words_to_cells(words, table):
         })
 
     return assigned_rows
-
 
 def analyze_pdf(pdf_path, dpi=DPI, psm=6):
     """Analyze each page for OCR words and ruled-table geometry."""
@@ -308,7 +423,9 @@ def analyze_pdf(pdf_path, dpi=DPI, psm=6):
             words = extract_words(image, psm=psm)
 
             if table.get("detected"):
-                table["rows"] = assign_words_to_cells(words, table)
+                table["rows"] = assign_words_to_cells(
+                    words, table, image=image
+                )
 
             results.append({
                 "page": page_number,
