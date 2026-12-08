@@ -18,7 +18,7 @@ def render_page(page, dpi=DPI):
     scale = dpi / 72
     pixmap = page.get_pixmap(
         matrix=pymupdf.Matrix(scale, scale),
-        colorspace=fitz.csGRAY,
+        colorspace=pymupdf.csGRAY,
         alpha=False,
     )
 
