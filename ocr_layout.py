@@ -95,6 +95,42 @@ def detect_table_lines(image):
     }
 
 
+def select_dense_horizontal_cluster(horizontal_positions):
+    """
+    Exclude isolated horizontal rules outside the table.
+
+    Table borders are usually separated by relatively small row intervals.
+    A large gap compared with the typical interval is treated as a break
+    between unrelated page content and the table grid.
+    """
+    positions = sorted(set(horizontal_positions))
+    if len(positions) < 3:
+        return positions
+
+    gaps = np.diff(positions)
+    typical_gap = float(np.median(gaps))
+    gap_limit = max(100, typical_gap * 2.5)
+
+    clusters = []
+    current = [positions[0]]
+
+    for previous, current_position in zip(positions, positions[1:]):
+        if current_position - previous <= gap_limit:
+            current.append(current_position)
+        else:
+            clusters.append(current)
+            current = [current_position]
+
+    clusters.append(current)
+
+    # Prefer the cluster with the most rule lines; use its vertical span
+    # as a tie-breaker. This avoids including isolated rules in page text.
+    return max(
+        clusters,
+        key=lambda cluster: (len(cluster), cluster[-1] - cluster[0])
+    )
+
+
 def detect_table_geometry(image, lines=None):
     """
     Detect a dominant ruled table and describe its grid.
@@ -104,7 +140,7 @@ def detect_table_geometry(image, lines=None):
     """
     height, width = image.shape[:2]
     lines = lines or detect_table_lines(image)
-    horizontal = lines["horizontal"]
+    horizontal = select_dense_horizontal_cluster(lines["horizontal"])
     vertical = lines["vertical"]
 
     if len(horizontal) < 3 or len(vertical) < 3:
